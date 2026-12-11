@@ -47,6 +47,27 @@ export function closeProjectDb(projectId: string): void {
   try { hit.db.close(); } catch { /* already closed */ }
 }
 
+// Projects with a data save (POST save-data) in flight. Saves are staged
+// asynchronously, so a second save or a schema sync (PUT) interleaving with
+// one could resurrect a table the user just removed. Callers answer 503
+// instead of waiting: nothing here may block the event loop.
+const dataWrites = new Set<string>();
+
+/** Claim the project's data-write slot. Returns false if a save is running. */
+export function tryBeginDataWrite(projectId: string): boolean {
+  if (dataWrites.has(projectId)) return false;
+  dataWrites.add(projectId);
+  return true;
+}
+
+export function endDataWrite(projectId: string): void {
+  dataWrites.delete(projectId);
+}
+
+export function isDataWriteInProgress(projectId: string): boolean {
+  return dataWrites.has(projectId);
+}
+
 /** Flush WAL into the main .db file so raw-file reads see all commits. */
 export function checkpointProjectDb(projectId: string): void {
   const hit = cache.get(projectId);

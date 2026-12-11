@@ -2,7 +2,7 @@ import { useEffect, useState, useCallback } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { ArrowLeft, Save, Loader2, RefreshCw } from 'lucide-react';
 import { nanoid } from 'nanoid';
-import { getProject, updateProject, resyncProjectSchema } from '../api/client.js';
+import { getProject, updateProject, resyncProjectSchema, isConflictError, apiErrorMessage } from '../api/client.js';
 import type { DatasetSchema, ProjectTab } from '../types/index.js';
 import { useProjectStore } from '../store/projectStore.js';
 import { useAppStore } from '../store/appStore.js';
@@ -115,11 +115,26 @@ export function ProjectEditor() {
     setSaving(true);
     setSaveError(null);
     try {
-      const updated = await updateProject(project.id, projectName.trim() || project.name, project.tables);
+      const updated = await updateProject(
+        project.id, projectName.trim() || project.name, project.tables, project.updatedAt,
+      );
       setProject(updated);
       setProjectName(updated.name);
     } catch (e) {
-      setSaveError((e as Error).message);
+      if (isConflictError(e)) {
+        // Changed in another tab, the project list or via MCP: saving this
+        // copy would drop tables. Load the current version instead.
+        try {
+          const fresh = await getProject(project.id);
+          setProject(fresh);
+          setProjectName(fresh.name);
+          setSaveError('This project was changed somewhere else. Loaded the latest version; please redo your last change.');
+        } catch (e2) {
+          setSaveError(apiErrorMessage(e2));
+        }
+      } else {
+        setSaveError(apiErrorMessage(e));
+      }
     } finally {
       setSaving(false);
     }

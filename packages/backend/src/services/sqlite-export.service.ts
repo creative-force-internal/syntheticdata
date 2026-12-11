@@ -7,6 +7,7 @@
 
 import Database from 'better-sqlite3';
 import fs from 'fs';
+import path from 'path';
 import readline from 'readline';
 import { nanoid } from 'nanoid';
 import type { ColumnDataType, ColumnSchema, DatasetSchema } from '../types/index.js';
@@ -252,42 +253,24 @@ export function reconcileTablesFromDb(tables: DatasetSchema[], dbPath: string): 
 // ─── Main builder ─────────────────────────────────────────────────────────────
 
 /**
- * Build a SQLite database file at `outPath` from per-table JSONL result files.
- * Safe to call multiple times.
- *
- * By default the existing file is deleted and rebuilt from scratch. With
- * `keepOtherTables`, the file is updated in place instead: only the schema
- * tables that have generated data are dropped and refilled, in one
- * transaction; every other table (D1 migration tables, d1_migrations) is kept.
+ * Build a fresh SQLite database file at `outPath` from per-table JSONL result
+ * files. Safe to call multiple times — will overwrite the existing file.
+ * Never use this on a project's live data DB: it deletes the file, including
+ * tables created through the D1 API. Use saveProjectData for that.
  */
 export async function buildSqliteDb(
   tables: DatasetSchema[],
   resultPaths: Record<string, string>, // tableId → JSONL path
   outPath: string,
-  opts: { keepOtherTables?: boolean } = {},
 ): Promise<void> {
-  const inPlace = !!opts.keepOtherTables;
-  if (!inPlace) {
-    // Remove existing file so we start clean (including WAL sidecars — a stale
-    // -wal from the old file must not be replayed into the new one)
-    for (const p of [outPath, `${outPath}-wal`, `${outPath}-shm`]) {
-      if (fs.existsSync(p)) fs.unlinkSync(p);
-    }
+  // Remove existing file so we start clean (including WAL sidecars — a stale
+  // -wal from the old file must not be replayed into the new one)
+  for (const p of [outPath, `${outPath}-wal`, `${outPath}-shm`]) {
+    if (fs.existsSync(p)) fs.unlinkSync(p);
   }
 
   const db = new Database(outPath);
   db.pragma('journal_mode = WAL');
-  if (inPlace) {
-    // DROP TABLE runs an implicit DELETE that would fire ON DELETE CASCADE
-    // into D1-created child tables. Must be set outside the transaction.
-    db.pragma('foreign_keys = OFF');
-    // One transaction across the awaits below: this connection is private to
-    // this call, so a failure rolls back to the previous data intact.
-    db.exec('BEGIN IMMEDIATE');
-  }
-  // Two schema tables can sanitize to the same name; drop it only once so
-  // the second appends, matching CREATE TABLE IF NOT EXISTS in a fresh file.
-  const replaced = new Set<string>();
 
   try {
     for (const table of tables) {
@@ -304,9 +287,14 @@ export async function buildSqliteDb(
         const rl = readline.createInterface({ input: fs.createReadStream(filePath), crlfDelay: Infinity });
         rl.on('line', (line) => {
           if (!line.trim()) return;
-          const firstRow = JSON.parse(line) as Record<string, unknown>;
-          columns = Object.keys(firstRow);
-          colTypes = columns.map(c => inferSqliteType(firstRow[c]));
+          // A throw inside a stream listener is uncaught and kills the process.
+          try {
+            const firstRow = JSON.parse(line) as Record<string, unknown>;
+            columns = Object.keys(firstRow);
+            colTypes = columns.map(c => inferSqliteType(firstRow[c]));
+          } catch (e) {
+            reject(e);
+          }
           rl.close();
         });
         rl.on('close', resolve);
@@ -316,10 +304,6 @@ export async function buildSqliteDb(
       if (columns.length === 0) continue;
 
       // ── Create table ─────────────────────────────────────────────────────
-      if (inPlace && !replaced.has(tableName.toLowerCase())) {
-        db.exec(`DROP TABLE IF EXISTS "${tableName}"`);
-        replaced.add(tableName.toLowerCase());
-      }
       const colDefs = columns.map((c, i) => `"${c.replace(/"/g, '""')}" ${colTypes[i]}`).join(', ');
       db.exec(`CREATE TABLE IF NOT EXISTS "${tableName}" (${colDefs})`);
 
@@ -337,23 +321,36 @@ export async function buildSqliteDb(
 
       await new Promise<void>((resolve, reject) => {
         const rl = readline.createInterface({ input: fs.createReadStream(filePath), crlfDelay: Infinity });
+        let failed = false;
         rl.on('line', (line) => {
-          if (!line.trim()) return;
-          const row = JSON.parse(line) as Record<string, unknown>;
-          batch.push(columns.map(c => {
-            const v = row[c];
-            if (v === null || v === undefined) return null;
-            if (typeof v === 'boolean') return v ? 1 : 0;
-            return v;
-          }));
-          if (batch.length >= BATCH) {
-            insertMany(batch);
-            batch = [];
+          if (failed || !line.trim()) return;
+          // A throw inside a stream listener is uncaught and kills the process.
+          try {
+            const row = JSON.parse(line) as Record<string, unknown>;
+            batch.push(columns.map(c => {
+              const v = row[c];
+              if (v === null || v === undefined) return null;
+              if (typeof v === 'boolean') return v ? 1 : 0;
+              return v;
+            }));
+            if (batch.length >= BATCH) {
+              insertMany(batch);
+              batch = [];
+            }
+          } catch (e) {
+            failed = true;
+            rl.close();
+            reject(e);
           }
         });
         rl.on('close', () => {
-          if (batch.length > 0) insertMany(batch);
-          resolve();
+          if (failed) return;
+          try {
+            if (batch.length > 0) insertMany(batch);
+            resolve();
+          } catch (e) {
+            reject(e);
+          }
         });
         rl.on('error', reject);
       });
@@ -376,13 +373,121 @@ export async function buildSqliteDb(
 
     // Planner statistics for the freshly built indexes
     try { db.exec('ANALYZE'); } catch { /* best effort */ }
-    if (inPlace) db.exec('COMMIT');
-  } catch (e) {
-    if (db.inTransaction) {
-      try { db.exec('ROLLBACK'); } catch { /* keep the original error */ }
-    }
-    throw e;
   } finally {
     db.close();
+  }
+}
+
+// ─── Save generated data into a project's live data DB ────────────────────────
+
+/**
+ * Copy every user table of the staging DB into `destPath` in ONE short,
+ * synchronous transaction, keeping every other table of `destPath` (tables
+ * created through the D1 API, d1_migrations).
+ *
+ *   - Table already in destPath → DELETE its rows and insert the staged rows
+ *     into the columns both sides share. Its definition (PK, UNIQUE, NOT NULL,
+ *     FKs, AUTOINCREMENT, D1-created indexes and triggers) is kept, so D1
+ *     child tables keep working.
+ *   - Table absent → create it as staged, with its indexes, and copy the rows.
+ *
+ * Synchronous on purpose: the write lock is never held across an await, so a
+ * D1 request on the cached connection never meets a held lock and never
+ * busy-waits on the event loop. A constraint violation rolls everything back.
+ * Triggers that D1 migrations put on a shared table fire for these DELETEs and
+ * INSERTs, as they would for the same writes made through the D1 API.
+ */
+function copyStagedTables(stagePath: string, destPath: string): void {
+  const db = new Database(destPath);
+  db.pragma('journal_mode = WAL');
+  // Clearing a parent table would fire ON DELETE CASCADE into D1-created
+  // child tables. No-op inside a transaction, so set it first.
+  db.pragma('foreign_keys = OFF');
+  const replaced: string[] = [];
+  try {
+    db.prepare('ATTACH DATABASE ? AS stage').run(stagePath);
+    try {
+      db.transaction(() => {
+        const staged = db
+          .prepare(`SELECT name, sql FROM stage.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`)
+          .all() as { name: string; sql: string }[];
+        const mainTables = new Map(
+          (db.prepare(`SELECT name FROM main.sqlite_master WHERE type='table'`).all() as { name: string }[])
+            .map(r => [r.name.toLowerCase(), r.name]),
+        );
+        const mainIndexes = new Set(
+          (db.prepare(`SELECT name FROM main.sqlite_master WHERE type='index'`).all() as { name: string }[])
+            .map(r => r.name.toLowerCase()),
+        );
+        const colsOf = (schema: 'main' | 'stage', table: string): string[] =>
+          (db.prepare(`PRAGMA ${schema}.table_info(${quoteIdent(table)})`).all() as { name: string }[])
+            .map(c => c.name);
+
+        for (const { name, sql } of staged) {
+          if (isInternalTable(name)) continue;
+          const existing = mainTables.get(name.toLowerCase());
+          if (existing) {
+            const mainCols = new Map(colsOf('main', existing).map(c => [c.toLowerCase(), c]));
+            const shared = colsOf('stage', name).filter(c => mainCols.has(c.toLowerCase()));
+            db.exec(`DELETE FROM main.${quoteIdent(existing)}`);
+            if (shared.length > 0) {
+              const dst = shared.map(c => quoteIdent(mainCols.get(c.toLowerCase())!)).join(', ');
+              const src = shared.map(quoteIdent).join(', ');
+              db.exec(`INSERT INTO main.${quoteIdent(existing)} (${dst}) SELECT ${src} FROM stage.${quoteIdent(name)}`);
+            }
+            replaced.push(existing);
+          } else {
+            // Unqualified CREATE TABLE in the staged SQL creates in main.
+            db.exec(sql);
+            db.exec(`INSERT INTO main.${quoteIdent(name)} SELECT * FROM stage.${quoteIdent(name)}`);
+            replaced.push(name);
+          }
+          // Add the staged indexes the destination does not have yet.
+          const idx = db
+            .prepare(`SELECT name, sql FROM stage.sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL`)
+            .all(name) as { name: string; sql: string }[];
+          for (const i of idx) {
+            if (mainIndexes.has(i.name.toLowerCase())) continue;
+            try {
+              db.exec(i.sql);
+              mainIndexes.add(i.name.toLowerCase());
+            } catch {
+              // Index failure must not fail the save (e.g. column not shared)
+            }
+          }
+        }
+      }).immediate();
+    } finally {
+      db.exec('DETACH DATABASE stage');
+    }
+    // Planner statistics only for the replaced tables, after the commit.
+    for (const t of replaced) {
+      try { db.exec(`ANALYZE main.${quoteIdent(t)}`); } catch { /* best effort */ }
+    }
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Save a generation job's rows into a project's live data DB without touching
+ * tables the project schema does not own. Rows are staged into a private temp
+ * DB first (slow, async, no lock on `destPath`), then copied over in one short
+ * synchronous transaction by copyStagedTables.
+ */
+export async function saveProjectData(
+  tables: DatasetSchema[],
+  resultPaths: Record<string, string>,
+  destPath: string,
+  stageDir: string,
+): Promise<void> {
+  const stagePath = path.join(stageDir, `stage_${nanoid()}.db`);
+  try {
+    await buildSqliteDb(tables, resultPaths, stagePath);
+    copyStagedTables(stagePath, destPath);
+  } finally {
+    for (const p of [stagePath, `${stagePath}-wal`, `${stagePath}-shm`]) {
+      try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch { /* best effort */ }
+    }
   }
 }
