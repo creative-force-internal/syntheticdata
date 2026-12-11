@@ -53,9 +53,15 @@ await app.register(rateLimit, {
     const projectId = (req.params as Record<string, string> | undefined)?.projectId;
     return `d1:${projectId ?? req.ip}`;
   },
-  errorResponseBuilder: (_req: unknown, context: { after: string }) => ({
-    error: `Rate limit exceeded. Retry after ${context.after}.`,
-  }),
+  // The plugin throws this object and has already set Retry-After. Fastify's
+  // error handler takes the status from `statusCode` (500 without it);
+  // non-enumerable so the body stays `{ error }`.
+  errorResponseBuilder: (_req: unknown, context: { after: string; statusCode: number }) =>
+    Object.defineProperty(
+      { error: `Rate limit exceeded. Retry after ${context.after}.` },
+      'statusCode',
+      { value: context.statusCode },
+    ),
 });
 
 const maxUploadMb = Number(process.env.MAX_UPLOAD_MB ?? 10);
