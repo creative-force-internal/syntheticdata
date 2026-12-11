@@ -214,9 +214,9 @@ const SQL_COMMENT_RE = /--[^\n]*|\/\*[\s\S]*?\*\//g;
 // header, not a `;`, and RAISE(ROLLBACK)/ON CONFLICT ROLLBACK are mid-statement.
 const TXN_CONTROL_RE = /(?:^|;)\s*(?:begin|commit|rollback|savepoint|release|end\s+transaction)\b/i;
 // Statements SQLite refuses (or ignores) inside a transaction: VACUUM errors,
-// and changing journal_mode to/from WAL errors. A script containing them
+// and changing journal_mode (`= x` or `(x)`) to/from WAL errors. A script containing them
 // cannot be made atomic, so it runs as-is.
-const NO_TXN_STMT_RE = /(?:^|;)\s*(?:vacuum\b|pragma\s+(?:\w+\.)?journal_mode\s*=)/i;
+const NO_TXN_STMT_RE = /(?:^|;)\s*(?:vacuum\b|pragma\s+(?:\w+\.)?journal_mode\s*[=(])/i;
 const FK_OFF_RE = /(?:^|;)\s*pragma\s+(?:main\.)?foreign_keys\s*=\s*['"]?(?:off|0|false|no)\b/i;
 
 /**
