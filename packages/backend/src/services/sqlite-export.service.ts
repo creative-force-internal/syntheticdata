@@ -38,23 +38,40 @@ function isInternalTable(name: string): boolean {
   return n.startsWith('sqlite_') || n.startsWith('_cf_') || n === 'd1_migrations';
 }
 
+/** Table name as written to SQLite (same sanitizing as CREATE TABLE below). */
+function sqliteTableName(name: string): string {
+  return name.replace(/[^a-zA-Z0-9_]/g, '_');
+}
+
+const quoteIdent = (name: string): string => `"${name.replace(/"/g, '""')}"`;
+
 /**
- * Additively sync the project schema into the existing SQLite DB, preserving
- * existing rows. Runs in one transaction: a failure leaves the DB unchanged.
+ * Sync a project schema edit into the existing SQLite DB, preserving rows.
+ * Runs in one transaction: a failure leaves the DB unchanged.
  *
  * Operations performed:
+ *   - Table removed by the user (in prevTables, not in tables) → DROP TABLE
+ *   - Column removed by the user (same table, old vs new)       → DROP COLUMN
  *   - New table in schema   → CREATE TABLE
  *   - New column in table   → ALTER TABLE … ADD COLUMN
  *
- * Never drops tables or columns. The data DB is shared with the D1-compatible
- * API, where users' own migrations create tables and columns the project
- * schema knows nothing about; "absent from the schema" does not mean "removed
- * by the user", so dropping on save destroyed migration-created data.
- * Names are compared case-insensitively, as SQLite does.
+ * Drops are driven ONLY by the old-vs-new schema diff, never by DB-vs-schema
+ * differences: the data DB is shared with the D1-compatible API, where users'
+ * own migrations create tables and columns the schema knows nothing about.
+ * Internal tables are never touched. Names are compared case-insensitively,
+ * as SQLite does.
  */
-export function updateSqliteSchema(tables: DatasetSchema[], dbPath: string): void {
+export function updateSqliteSchema(
+  prevTables: DatasetSchema[],
+  tables: DatasetSchema[],
+  dbPath: string,
+): void {
   const db = new Database(dbPath);
   db.pragma('journal_mode = WAL');
+  // DROP TABLE runs an implicit DELETE; with foreign keys on, that fires
+  // ON DELETE CASCADE into D1-created child tables. No-op inside a
+  // transaction, so set it on this short-lived connection first.
+  db.pragma('foreign_keys = OFF');
 
   try {
     // IMMEDIATE takes the write lock before reading sqlite_master, so a D1
@@ -67,34 +84,65 @@ export function updateSqliteSchema(tables: DatasetSchema[], dbPath: string): voi
             .all() as { name: string }[]
         ).map(r => r.name.toLowerCase()),
       );
+      const columnsOf = (tableName: string): Set<string> => new Set(
+        (
+          db
+            .prepare(`PRAGMA table_info(${quoteIdent(tableName)})`)
+            .all() as { name: string }[]
+        ).map(c => c.name.toLowerCase()),
+      );
 
+      const newByName = new Map(
+        tables.map(t => [sqliteTableName(t.name).toLowerCase(), t]),
+      );
+
+      // ── Drops: only what the user removed from the schema ────────────────
+      for (const prev of prevTables) {
+        if (prev.columns.length === 0) continue; // never created by this sync
+        const prevName = sqliteTableName(prev.name);
+        const key = prevName.toLowerCase();
+        if (isInternalTable(prevName) || !existingTableNames.has(key)) continue;
+
+        const next = newByName.get(key);
+        if (!next) {
+          db.exec(`DROP TABLE IF EXISTS ${quoteIdent(prevName)}`);
+          existingTableNames.delete(key);
+          continue;
+        }
+
+        const keep = new Set(next.columns.map(c => c.name.toLowerCase()));
+        const inDb = columnsOf(prevName);
+        for (const col of prev.columns) {
+          const colKey = col.name.toLowerCase();
+          if (keep.has(colKey) || !inDb.has(colKey)) continue;
+          try {
+            db.exec(`ALTER TABLE ${quoteIdent(prevName)} DROP COLUMN ${quoteIdent(col.name)}`);
+          } catch {
+            // Column is part of a PK/UNIQUE/index/FK — leave it
+          }
+        }
+      }
+
+      // ── Creates / adds ───────────────────────────────────────────────────
       for (const table of tables) {
         if (table.columns.length === 0) continue;
-        const tableName = table.name.replace(/[^a-zA-Z0-9_]/g, '_');
+        const tableName = sqliteTableName(table.name);
         if (isInternalTable(tableName)) continue;
 
         if (!existingTableNames.has(tableName.toLowerCase())) {
           // Brand-new table — create empty
           const colDefs = table.columns
-            .map(c => `"${c.name.replace(/"/g, '""')}" ${dataTypeToSqlite(c.dataType)}`)
+            .map(c => `${quoteIdent(c.name)} ${dataTypeToSqlite(c.dataType)}`)
             .join(', ');
-          db.exec(`CREATE TABLE "${tableName}" (${colDefs})`);
+          db.exec(`CREATE TABLE ${quoteIdent(tableName)} (${colDefs})`);
           existingTableNames.add(tableName.toLowerCase());
         } else {
           // Table exists — add columns it lacks
-          const existingColNames = new Set(
-            (
-              db
-                .prepare(`PRAGMA table_info("${tableName}")`)
-                .all() as { name: string }[]
-            ).map(c => c.name.toLowerCase()),
-          );
-
+          const existingColNames = columnsOf(tableName);
           for (const col of table.columns) {
             if (!existingColNames.has(col.name.toLowerCase())) {
-              const safeName = col.name.replace(/"/g, '""');
               db.exec(
-                `ALTER TABLE "${tableName}" ADD COLUMN "${safeName}" ${dataTypeToSqlite(col.dataType)}`,
+                `ALTER TABLE ${quoteIdent(tableName)} ADD COLUMN ${quoteIdent(col.name)} ${dataTypeToSqlite(col.dataType)}`,
               );
               existingColNames.add(col.name.toLowerCase());
             }
@@ -143,9 +191,10 @@ export function reconcileTablesFromDb(tables: DatasetSchema[], dbPath: string): 
         .all() as { name: string }[]
     ).map(r => r.name).filter(n => !isInternalTable(n));
 
-    // SQLite table/column names are case-insensitive — match the same way so
-    // a case-only difference is not reported as a new table/column.
-    const byName = new Map(tables.map(t => [t.name.toLowerCase(), t]));
+    // Key on the name as written to SQLite ("order items" → order_items) and
+    // compare case-insensitively, as SQLite does, so neither a sanitized nor a
+    // case-only difference is reported as a new table/column.
+    const byName = new Map(tables.map(t => [sqliteTableName(t.name).toLowerCase(), t]));
     const result: DatasetSchema[] = [...tables];
     const addedTables: string[] = [];
     const addedColumns: Record<string, string[]> = {};
@@ -164,7 +213,7 @@ export function reconcileTablesFromDb(tables: DatasetSchema[], dbPath: string): 
     };
 
     for (const tableName of dbTableNames) {
-      const cols = db.prepare(`PRAGMA table_info("${tableName}")`).all() as {
+      const cols = db.prepare(`PRAGMA table_info(${quoteIdent(tableName)})`).all() as {
         name: string;
         type: string;
         notnull: number;
@@ -204,26 +253,48 @@ export function reconcileTablesFromDb(tables: DatasetSchema[], dbPath: string): 
 
 /**
  * Build a SQLite database file at `outPath` from per-table JSONL result files.
- * Safe to call multiple times — will overwrite the existing file.
+ * Safe to call multiple times.
+ *
+ * By default the existing file is deleted and rebuilt from scratch. With
+ * `keepOtherTables`, the file is updated in place instead: only the schema
+ * tables that have generated data are dropped and refilled, in one
+ * transaction; every other table (D1 migration tables, d1_migrations) is kept.
  */
 export async function buildSqliteDb(
   tables: DatasetSchema[],
   resultPaths: Record<string, string>, // tableId → JSONL path
   outPath: string,
+  opts: { keepOtherTables?: boolean } = {},
 ): Promise<void> {
-  // Remove existing file so we start clean (including WAL sidecars — a stale
-  // -wal from the old file must not be replayed into the new one)
-  for (const p of [outPath, `${outPath}-wal`, `${outPath}-shm`]) {
-    if (fs.existsSync(p)) fs.unlinkSync(p);
+  const inPlace = !!opts.keepOtherTables;
+  if (!inPlace) {
+    // Remove existing file so we start clean (including WAL sidecars — a stale
+    // -wal from the old file must not be replayed into the new one)
+    for (const p of [outPath, `${outPath}-wal`, `${outPath}-shm`]) {
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    }
   }
 
   const db = new Database(outPath);
   db.pragma('journal_mode = WAL');
+  if (inPlace) {
+    // DROP TABLE runs an implicit DELETE that would fire ON DELETE CASCADE
+    // into D1-created child tables. Must be set outside the transaction.
+    db.pragma('foreign_keys = OFF');
+    // One transaction across the awaits below: this connection is private to
+    // this call, so a failure rolls back to the previous data intact.
+    db.exec('BEGIN IMMEDIATE');
+  }
+  // Two schema tables can sanitize to the same name; drop it only once so
+  // the second appends, matching CREATE TABLE IF NOT EXISTS in a fresh file.
+  const replaced = new Set<string>();
 
   try {
     for (const table of tables) {
       const filePath = resultPaths[table.id];
       if (!filePath || !fs.existsSync(filePath)) continue;
+      const tableName = table.name.replace(/[^a-zA-Z0-9_]/g, '_');
+      if (isInternalTable(tableName)) continue;
 
       // ── Peek at the first row to learn column names + types ──────────────
       let columns: string[] = [];
@@ -245,7 +316,10 @@ export async function buildSqliteDb(
       if (columns.length === 0) continue;
 
       // ── Create table ─────────────────────────────────────────────────────
-      const tableName = table.name.replace(/[^a-zA-Z0-9_]/g, '_');
+      if (inPlace && !replaced.has(tableName.toLowerCase())) {
+        db.exec(`DROP TABLE IF EXISTS "${tableName}"`);
+        replaced.add(tableName.toLowerCase());
+      }
       const colDefs = columns.map((c, i) => `"${c.replace(/"/g, '""')}" ${colTypes[i]}`).join(', ');
       db.exec(`CREATE TABLE IF NOT EXISTS "${tableName}" (${colDefs})`);
 
@@ -302,6 +376,12 @@ export async function buildSqliteDb(
 
     // Planner statistics for the freshly built indexes
     try { db.exec('ANALYZE'); } catch { /* best effort */ }
+    if (inPlace) db.exec('COMMIT');
+  } catch (e) {
+    if (db.inTransaction) {
+      try { db.exec('ROLLBACK'); } catch { /* keep the original error */ }
+    }
+    throw e;
   } finally {
     db.close();
   }

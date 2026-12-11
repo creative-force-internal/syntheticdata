@@ -7,11 +7,16 @@
  *   node packages/backend/scripts/check-d1-safety.mjs [baseUrl]
  *
  * Checks:
- *   1. A failing multi-statement /execute script rolls back completely.
+ *   1. A failing multi-statement /execute script rolls back completely;
+ *      scripts with VACUUM / PRAGMA journal_mode still run (outside a txn).
  *   2. A project save (PUT /api/v1/projects/:id) keeps D1-created tables,
  *      including d1_migrations and an AUTOINCREMENT table (sqlite_sequence),
- *      and still creates schema tables / adds schema columns.
- *   3. Exceeding the D1 rate limit returns 429 with a Retry-After header.
+ *      still creates schema tables / adds schema columns, and drops only the
+ *      tables/columns the user removed from the schema.
+ *   3. save-data rebuilds schema tables in place and keeps D1-created tables.
+ *   4. resync-schema neither re-adds removed tables, nor surfaces internal
+ *      tables, nor duplicates a sanitized name ("order items" vs order_items).
+ *   5. Exceeding the D1 rate limit returns 429 with a Retry-After header.
  */
 
 const BASE = process.argv[2] ?? 'http://127.0.0.1:3001';
@@ -99,6 +104,12 @@ check(rebuild.status === 200, `FK-off table rebuild applies (got ${rebuild.statu
 const kids = await d1('/query', { sql: 'SELECT COUNT(*) AS n FROM child' });
 check(kids.json.results?.[0]?.n === 1, 'table rebuild kept child rows (no cascade)');
 
+// Scripts that cannot run inside a transaction still run.
+const vac = await d1('/execute', { sql: `CREATE TABLE vac_t (x INTEGER); VACUUM;` });
+check(vac.status === 200, `script with VACUUM runs (got ${vac.status} ${JSON.stringify(vac.json)})`);
+const jm = await d1('/execute', { sql: `PRAGMA journal_mode=WAL; CREATE TABLE jm_t (x INTEGER);` });
+check(jm.status === 200, `script with PRAGMA journal_mode runs (got ${jm.status} ${JSON.stringify(jm.json)})`);
+
 // ── 2. Project save keeps D1-created tables ──────────────────────────────────
 const before = await tableNames();
 const put = await api('PUT', `/api/v1/projects/${project.id}`, {
@@ -122,7 +133,69 @@ check(colNames.includes('email'), 'D1-created column email kept');
 const rows = await d1('/query', { sql: 'SELECT COUNT(*) AS n FROM Users' });
 check(rows.json.results?.[0]?.n === 1, 'Users rows kept');
 
-// ── 3. Rate limit → 429 + Retry-After ────────────────────────────────────────
+// User removes table "orders" and column "nickname" in the editor.
+const put2 = await api('PUT', `/api/v1/projects/${project.id}`, {
+  name: 'd1-safety-check (renamed)',
+  tables: [table('t1', 'users', [col('c1', 'ID', 'integer')])],
+});
+check(put2.status === 200, `second save returns 200 (got ${put2.status})`);
+const after2 = await tableNames();
+check(!after2.includes('orders'), 'table removed from schema (orders) dropped');
+for (const t of before) check(after2.includes(t), `table ${t} survived second save`);
+const cols2 = (await d1('/query', { sql: `PRAGMA table_info("Users")` })).json.results.map(c => c.name);
+check(!cols2.includes('nickname'), 'column removed from schema (nickname) dropped');
+check(cols2.includes('email'), 'D1-created column email kept after second save');
+
+// ── 3. save-data keeps D1-created tables ─────────────────────────────────────
+const put3 = await api('PUT', `/api/v1/projects/${project.id}`, {
+  name: 'd1-safety-check (renamed)',
+  tables: [
+    table('t1', 'users', [col('c1', 'ID', 'integer')]),
+    table('t3', 'order items', [col('c4', 'id', 'integer'), col('c5', 'qty', 'integer')]),
+  ],
+});
+check(put3.status === 200, `third save returns 200 (got ${put3.status})`);
+const gen = await api('POST', '/api/v1/generate/project', {
+  projectId: project.id,
+  // The generator needs a config for every schema table.
+  tableConfigs: [{ tableId: 't1', rowCount: 5 }, { tableId: 't3', rowCount: 5 }],
+  seed: 1,
+});
+check(gen.status === 200, `generate starts (got ${gen.status} ${JSON.stringify(gen.json)})`);
+const jobId = gen.json.data?.jobId;
+let jobStatus;
+for (let i = 0; i < 100; i++) {
+  jobStatus = (await api('GET', `/api/v1/generate/project/${jobId}/status`)).json.data?.status;
+  if (jobStatus === 'done' || jobStatus === 'error') break;
+  await new Promise(r => setTimeout(r, 100));
+}
+check(jobStatus === 'done', `generate job done (got ${jobStatus})`);
+const beforeSave = await tableNames();
+const save = await api('POST', `/api/v1/projects/${project.id}/save-data`, { jobId });
+check(save.status === 200, `save-data returns 200 (got ${save.status} ${JSON.stringify(save.json)})`);
+const afterSave = await tableNames();
+// Schema tables are dropped and recreated, so compare case-insensitively
+// (users replaces D1's Users).
+const afterSaveLc = afterSave.map(t => t.toLowerCase());
+for (const t of beforeSave) check(afterSaveLc.includes(t.toLowerCase()), `table ${t} survived save-data`);
+const oi = await d1('/query', { sql: 'SELECT COUNT(*) AS n FROM order_items' });
+check(oi.json.results?.[0]?.n === 5, `order_items refilled with generated rows (got ${oi.json.results?.[0]?.n})`);
+const mig = await d1('/query', { sql: 'SELECT COUNT(*) AS n FROM d1_migrations' });
+check(mig.json.results?.[0]?.n === 1, 'd1_migrations rows kept after save-data');
+const kids2 = await d1('/query', { sql: 'SELECT COUNT(*) AS n FROM child' });
+check(kids2.json.results?.[0]?.n === 1, 'D1 child rows kept after save-data');
+
+// ── 4. resync-schema ─────────────────────────────────────────────────────────
+const resync = await api('POST', `/api/v1/projects/${project.id}/resync-schema`, {});
+check(resync.status === 200, `resync-schema returns 200 (got ${resync.status})`);
+const synced = resync.json.data.project.tables.map(t => t.name);
+const sanitized = synced.map(n => n.replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase());
+check(sanitized.filter(n => n === 'order_items').length === 1, `resync does not duplicate "order items" (${synced})`);
+check(sanitized.filter(n => n === 'users').length === 1, 'resync does not duplicate users/Users');
+check(!sanitized.includes('orders'), 'resync does not re-add dropped table orders');
+check(!sanitized.some(n => n.startsWith('sqlite_') || n === 'd1_migrations'), 'resync hides internal tables');
+
+// ── 5. Rate limit → 429 + Retry-After ────────────────────────────────────────
 let limited;
 for (let i = 0; i < 200 && !limited; i++) {
   const r = await d1('/query', { sql: 'SELECT 1' });

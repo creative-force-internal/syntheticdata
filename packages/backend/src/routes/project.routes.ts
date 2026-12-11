@@ -177,7 +177,7 @@ export async function projectRoutes(app: FastifyInstance) {
         // Evict any cached D1 connection so schema changes are not served
         // through stale prepared statements.
         closeProjectDb(req.params.id);
-        updateSqliteSchema(updated.tables, dbPath);
+        updateSqliteSchema(existing.tables, updated.tables, dbPath);
       } catch (e) {
         app.log.warn({ err: e, projectId: req.params.id }, 'Failed to update project DB schema');
       }
@@ -520,10 +520,12 @@ export async function projectRoutes(app: FastifyInstance) {
       ensureProjectDataDir();
       const dbPath = projectDbPath(req.params.id);
 
-      // A cached D1 connection would pin the old file (Windows: unlink fails
-      // on open handles) and keep serving stale data after the rebuild.
+      // Rebuild the schema tables in place: the file also holds tables that
+      // users' D1 migrations created (and d1_migrations), which must survive.
+      // Evict the cached D1 connection so it does not serve stale prepared
+      // statements for the replaced tables.
       closeProjectDb(req.params.id);
-      await buildSqliteDb(project.tables, job.resultPaths, dbPath);
+      await buildSqliteDb(project.tables, job.resultPaths, dbPath, { keepOtherTables: true });
 
       reply.send({ ok: true, data: { savedAt: new Date().toISOString() } });
     },
