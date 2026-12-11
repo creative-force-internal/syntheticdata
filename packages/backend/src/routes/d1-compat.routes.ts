@@ -213,6 +213,10 @@ const SQL_COMMENT_RE = /--[^\n]*|\/\*[\s\S]*?\*\//g;
 // Statement-leading transaction control. A trigger body's BEGIN follows its
 // header, not a `;`, and RAISE(ROLLBACK)/ON CONFLICT ROLLBACK are mid-statement.
 const TXN_CONTROL_RE = /(?:^|;)\s*(?:begin|commit|rollback|savepoint|release|end\s+transaction)\b/i;
+// Statements SQLite refuses (or ignores) inside a transaction: VACUUM errors,
+// and changing journal_mode to/from WAL errors. A script containing them
+// cannot be made atomic, so it runs as-is.
+const NO_TXN_STMT_RE = /(?:^|;)\s*(?:vacuum\b|pragma\s+(?:\w+\.)?journal_mode\s*=)/i;
 const FK_OFF_RE = /(?:^|;)\s*pragma\s+(?:main\.)?foreign_keys\s*=\s*['"]?(?:off|0|false|no)\b/i;
 
 /**
@@ -221,16 +225,16 @@ const FK_OFF_RE = /(?:^|;)\s*pragma\s+(?:main\.)?foreign_keys\s*=\s*['"]?(?:off|
  *
  * - Scripts with their own BEGIN/COMMIT/SAVEPOINT own their atomicity: SQLite
  *   rejects a nested BEGIN, so they run as-is.
+ * - Scripts with VACUUM or `PRAGMA journal_mode=` cannot run inside a
+ *   transaction, so they also run as-is (not atomic, as before).
  * - `PRAGMA foreign_keys` is a no-op inside a transaction. Table-rebuild
  *   migrations turn it OFF so DROP TABLE does not fire ON DELETE CASCADE on
  *   child rows; honour that by switching it off around the transaction and
  *   restoring the previous value afterwards.
- * - Statements that cannot run in a transaction (VACUUM) fail and roll the
- *   whole script back; send them as a separate request.
  */
 function execScript(db: BetterSqlite3.Database, sql: string): void {
   const code = sql.replace(SQL_COMMENT_RE, ' ');
-  if (TXN_CONTROL_RE.test(code)) {
+  if (TXN_CONTROL_RE.test(code) || NO_TXN_STMT_RE.test(code)) {
     db.exec(sql);
     return;
   }
