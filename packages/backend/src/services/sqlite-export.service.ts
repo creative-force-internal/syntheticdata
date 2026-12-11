@@ -30,76 +30,78 @@ function dataTypeToSqlite(dt: ColumnDataType): string {
 // ─── Schema diff + ALTER ──────────────────────────────────────────────────────
 
 /**
- * Diff the project schema against the existing SQLite DB and apply ALTER TABLE
- * statements in-place, preserving existing rows.
+ * Tables owned by SQLite itself, Cloudflare/D1 tooling, or migration runners.
+ * They must never be created, altered, or surfaced as project tables.
+ */
+function isInternalTable(name: string): boolean {
+  const n = name.toLowerCase();
+  return n.startsWith('sqlite_') || n.startsWith('_cf_') || n === 'd1_migrations';
+}
+
+/**
+ * Additively sync the project schema into the existing SQLite DB, preserving
+ * existing rows. Runs in one transaction: a failure leaves the DB unchanged.
  *
  * Operations performed:
  *   - New table in schema   → CREATE TABLE
- *   - Table removed         → DROP TABLE
  *   - New column in table   → ALTER TABLE … ADD COLUMN
- *   - Column removed        → ALTER TABLE … DROP COLUMN (SQLite ≥ 3.35)
+ *
+ * Never drops tables or columns. The data DB is shared with the D1-compatible
+ * API, where users' own migrations create tables and columns the project
+ * schema knows nothing about; "absent from the schema" does not mean "removed
+ * by the user", so dropping on save destroyed migration-created data.
+ * Names are compared case-insensitively, as SQLite does.
  */
 export function updateSqliteSchema(tables: DatasetSchema[], dbPath: string): void {
   const db = new Database(dbPath);
   db.pragma('journal_mode = WAL');
 
   try {
-    const existingTableRows = db
-      .prepare(`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`)
-      .all() as { name: string }[];
-    const existingTableNames = new Set(existingTableRows.map(r => r.name));
+    // IMMEDIATE takes the write lock before reading sqlite_master, so a D1
+    // write cannot create a table between the read and our CREATE.
+    db.transaction(() => {
+      const existingTableNames = new Set(
+        (
+          db
+            .prepare(`SELECT name FROM sqlite_master WHERE type='table'`)
+            .all() as { name: string }[]
+        ).map(r => r.name.toLowerCase()),
+      );
 
-    const newTableNames = new Set(
-      tables.map(t => t.name.replace(/[^a-zA-Z0-9_]/g, '_')),
-    );
+      for (const table of tables) {
+        if (table.columns.length === 0) continue;
+        const tableName = table.name.replace(/[^a-zA-Z0-9_]/g, '_');
+        if (isInternalTable(tableName)) continue;
 
-    // Drop tables removed from schema
-    for (const { name } of existingTableRows) {
-      if (!newTableNames.has(name)) {
-        db.exec(`DROP TABLE IF EXISTS "${name}"`);
-      }
-    }
+        if (!existingTableNames.has(tableName.toLowerCase())) {
+          // Brand-new table — create empty
+          const colDefs = table.columns
+            .map(c => `"${c.name.replace(/"/g, '""')}" ${dataTypeToSqlite(c.dataType)}`)
+            .join(', ');
+          db.exec(`CREATE TABLE "${tableName}" (${colDefs})`);
+          existingTableNames.add(tableName.toLowerCase());
+        } else {
+          // Table exists — add columns it lacks
+          const existingColNames = new Set(
+            (
+              db
+                .prepare(`PRAGMA table_info("${tableName}")`)
+                .all() as { name: string }[]
+            ).map(c => c.name.toLowerCase()),
+          );
 
-    for (const table of tables) {
-      if (table.columns.length === 0) continue;
-      const tableName = table.name.replace(/[^a-zA-Z0-9_]/g, '_');
-
-      if (!existingTableNames.has(tableName)) {
-        // Brand-new table — create empty
-        const colDefs = table.columns
-          .map(c => `"${c.name.replace(/"/g, '""')}" ${dataTypeToSqlite(c.dataType)}`)
-          .join(', ');
-        db.exec(`CREATE TABLE "${tableName}" (${colDefs})`);
-      } else {
-        // Table exists — diff columns
-        const existingCols = db
-          .prepare(`PRAGMA table_info("${tableName}")`)
-          .all() as { name: string }[];
-        const existingColNames = new Set(existingCols.map(c => c.name));
-        const newColNames = new Set(table.columns.map(c => c.name));
-
-        // Add new columns
-        for (const col of table.columns) {
-          if (!existingColNames.has(col.name)) {
-            const safeName = col.name.replace(/"/g, '""');
-            db.exec(
-              `ALTER TABLE "${tableName}" ADD COLUMN "${safeName}" ${dataTypeToSqlite(col.dataType)}`,
-            );
-          }
-        }
-
-        // Drop removed columns (SQLite ≥ 3.35 — silently skip if unsupported)
-        for (const col of existingCols) {
-          if (!newColNames.has(col.name)) {
-            try {
-              db.exec(`ALTER TABLE "${tableName}" DROP COLUMN "${col.name.replace(/"/g, '""')}"`);
-            } catch {
-              // SQLite version too old or column has a constraint — leave it
+          for (const col of table.columns) {
+            if (!existingColNames.has(col.name.toLowerCase())) {
+              const safeName = col.name.replace(/"/g, '""');
+              db.exec(
+                `ALTER TABLE "${tableName}" ADD COLUMN "${safeName}" ${dataTypeToSqlite(col.dataType)}`,
+              );
+              existingColNames.add(col.name.toLowerCase());
             }
           }
         }
       }
-    }
+    }).immediate();
   } finally {
     db.close();
   }
@@ -137,11 +139,13 @@ export function reconcileTablesFromDb(tables: DatasetSchema[], dbPath: string): 
     const ts = new Date().toISOString();
     const dbTableNames = (
       db
-        .prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+        .prepare(`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`)
         .all() as { name: string }[]
-    ).map(r => r.name);
+    ).map(r => r.name).filter(n => !isInternalTable(n));
 
-    const byName = new Map(tables.map(t => [t.name, t]));
+    // SQLite table/column names are case-insensitive — match the same way so
+    // a case-only difference is not reported as a new table/column.
+    const byName = new Map(tables.map(t => [t.name.toLowerCase(), t]));
     const result: DatasetSchema[] = [...tables];
     const addedTables: string[] = [];
     const addedColumns: Record<string, string[]> = {};
@@ -167,7 +171,7 @@ export function reconcileTablesFromDb(tables: DatasetSchema[], dbPath: string): 
         pk: number;
       }[];
 
-      const existing = byName.get(tableName);
+      const existing = byName.get(tableName.toLowerCase());
       if (!existing) {
         result.push({
           id: nanoid(),
@@ -180,8 +184,8 @@ export function reconcileTablesFromDb(tables: DatasetSchema[], dbPath: string): 
         });
         addedTables.push(tableName);
       } else {
-        const have = new Set(existing.columns.map(c => c.name));
-        const fresh = cols.filter(c => !have.has(c.name));
+        const have = new Set(existing.columns.map(c => c.name.toLowerCase()));
+        const fresh = cols.filter(c => !have.has(c.name.toLowerCase()));
         if (fresh.length) {
           existing.columns.push(...fresh.map(buildCol));
           existing.updatedAt = ts;
