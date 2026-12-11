@@ -57,6 +57,16 @@
           "protocol": "tcp"
         }
       ],
+      "healthCheck": {
+        "command": [
+          "CMD-SHELL",
+          "node -e \"fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""
+        ],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 60
+      },
       "dockerLabels": {
         "traefik.enable": "true",
         "traefik.http.routers.syntheticdata.rule": "Host(`syntheticdata.creativeoperations.com`)",

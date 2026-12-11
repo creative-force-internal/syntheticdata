@@ -14,6 +14,7 @@ import { groupRoutes } from './routes/group.routes.js';
 import rateLimit from '@fastify/rate-limit';
 import { mcpRoutes } from './routes/mcp.routes.js';
 import { d1Routes } from './routes/d1-compat.routes.js';
+import { removeLeftoverStageFiles } from './services/tempfile.service.js';
 
 const app = Fastify({
   logger: {
@@ -53,13 +54,22 @@ await app.register(rateLimit, {
     const projectId = (req.params as Record<string, string> | undefined)?.projectId;
     return `d1:${projectId ?? req.ip}`;
   },
-  errorResponseBuilder: (_req: unknown, context: { after: string }) => ({
-    error: `Rate limit exceeded. Retry after ${context.after}.`,
-  }),
+  // The plugin throws this object and has already set Retry-After. Fastify's
+  // error handler takes the status from `statusCode` (500 without it);
+  // non-enumerable so the body stays `{ error }`.
+  errorResponseBuilder: (_req: unknown, context: { after: string; statusCode: number }) =>
+    Object.defineProperty(
+      { error: `Rate limit exceeded. Retry after ${context.after}.` },
+      'statusCode',
+      { value: context.statusCode },
+    ),
 });
 
 const maxUploadMb = Number(process.env.MAX_UPLOAD_MB ?? 10);
 await app.register(multipart, { limits: { fileSize: maxUploadMb * 1024 * 1024 } });
+
+// A save-data killed mid-way (crash, redeploy) leaves its staging DB behind.
+removeLeftoverStageFiles();
 
 await app.register(schemaRoutes, { prefix: '/api/v1' });
 await app.register(generateRoutes, { prefix: '/api/v1' });

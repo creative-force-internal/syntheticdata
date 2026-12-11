@@ -207,6 +207,47 @@ function execQuery<T>(
 // literals), so the thrown error is the detector.
 const MULTI_STMT_MSG = 'The supplied SQL string contains more than one statement';
 
+// Detection-only patterns for multi-statement scripts (comments stripped first;
+// a false positive just falls back to running the script as-is).
+const SQL_COMMENT_RE = /--[^\n]*|\/\*[\s\S]*?\*\//g;
+// Statement-leading transaction control. A trigger body's BEGIN follows its
+// header, not a `;`, and RAISE(ROLLBACK)/ON CONFLICT ROLLBACK are mid-statement.
+const TXN_CONTROL_RE = /(?:^|;)\s*(?:begin|commit|rollback|savepoint|release|end\s+transaction)\b/i;
+// Statements SQLite refuses (or ignores) inside a transaction: VACUUM errors,
+// and changing journal_mode (`= x` or `(x)`) to/from WAL errors. A script containing them
+// cannot be made atomic, so it runs as-is.
+const NO_TXN_STMT_RE = /(?:^|;)\s*(?:vacuum\b|pragma\s+(?:\w+\.)?journal_mode\s*[=(])/i;
+const FK_OFF_RE = /(?:^|;)\s*pragma\s+(?:main\.)?foreign_keys\s*[=(]\s*['"]?(?:off|0|false|no)\b/i;
+
+/**
+ * Run a multi-statement script (a migration file) atomically, as D1 does:
+ * either every statement applies or none does.
+ *
+ * - Scripts with their own BEGIN/COMMIT/SAVEPOINT own their atomicity: SQLite
+ *   rejects a nested BEGIN, so they run as-is.
+ * - Scripts with VACUUM or `PRAGMA journal_mode=` cannot run inside a
+ *   transaction, so they also run as-is (not atomic, as before).
+ * - `PRAGMA foreign_keys` is a no-op inside a transaction. Table-rebuild
+ *   migrations turn it OFF so DROP TABLE does not fire ON DELETE CASCADE on
+ *   child rows; honour that by switching it off around the transaction and
+ *   restoring the previous value afterwards.
+ */
+function execScript(db: BetterSqlite3.Database, sql: string): void {
+  const code = sql.replace(SQL_COMMENT_RE, ' ');
+  if (TXN_CONTROL_RE.test(code) || NO_TXN_STMT_RE.test(code)) {
+    db.exec(sql);
+    return;
+  }
+  const fkOff = !db.inTransaction && FK_OFF_RE.test(code);
+  const fkWas = fkOff ? db.pragma('foreign_keys', { simple: true }) : 0;
+  if (fkOff) db.pragma('foreign_keys = OFF');
+  try {
+    db.transaction(() => db.exec(sql))();
+  } finally {
+    if (fkOff) db.pragma(`foreign_keys = ${fkWas ? 'ON' : 'OFF'}`);
+  }
+}
+
 function execStatement(
   db: BetterSqlite3.Database,
   sql: string,
@@ -230,7 +271,7 @@ function execStatement(
     // path is only valid when none were supplied.
     if ((e as Error).message === MULTI_STMT_MSG && params.length === 0) {
       try {
-        db.exec(sql);
+        execScript(db, sql);
         return { results: [], lastRowId: null, changes: 0, duration: Date.now() - t0 };
       } catch (e2) {
         return { error: (e2 as Error).message };

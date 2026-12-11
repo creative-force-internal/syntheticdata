@@ -12,8 +12,10 @@ import { inferFkCandidates } from '../services/fk-inference.service.js';
 import { parseErJson } from '../services/er-parser.service.js';
 import { generateProject } from '../services/multi-generate.service.js';
 import { appendJsonlChunk, readJsonlRows, jobTempPath, getTempDir } from '../services/tempfile.service.js';
-import { buildSqliteDb, updateSqliteSchema, reconcileTablesFromDb } from '../services/sqlite-export.service.js';
-import { closeProjectDb, checkpointProjectDb } from '../services/project-db.service.js';
+import { buildSqliteDb, saveProjectData, updateSqliteSchema, reconcileTablesFromDb } from '../services/sqlite-export.service.js';
+import {
+  closeProjectDb, checkpointProjectDb, tryBeginDataWrite, endDataWrite, isDataWriteInProgress,
+} from '../services/project-db.service.js';
 import { buildZipFromDb } from '../services/zip-export.service.js';
 import { GenerationCancelledError } from '../types/index.js';
 import type { DatasetSchema, Project, TableRowConfig } from '../types/index.js';
@@ -80,7 +82,12 @@ const ProjectBodyZ = z.object({
   name: z.string().min(1),
   tables: z.array(TableZ),
   groupId: z.string().nullable().optional(),
+  // Optimistic concurrency (PUT only): the updatedAt the client loaded.
+  expectedUpdatedAt: z.string().optional(),
 });
+
+// Seconds a client should wait before retrying while a data save runs.
+const DATA_WRITE_RETRY_AFTER_S = 5;
 
 function validateGroupId(groupId: string | null | undefined, reply: FastifyReply): boolean {
   if (groupId == null) return true;
@@ -162,6 +169,23 @@ export async function projectRoutes(app: FastifyInstance) {
     const parsed = ProjectBodyZ.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ ok: false, error: parsed.error.message });
     if (!validateGroupId(parsed.data.groupId, reply)) return;
+
+    // A client that loaded an older version (second tab, list snapshot, MCP
+    // edit since page load) would otherwise drop tables nobody removed.
+    const { expectedUpdatedAt } = parsed.data;
+    if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== existing.updatedAt) {
+      return reply.code(409).send({
+        ok: false,
+        error: 'This project was changed somewhere else. Reload it and try again.',
+      });
+    }
+    if (isDataWriteInProgress(req.params.id)) {
+      return reply
+        .code(503)
+        .header('Retry-After', String(DATA_WRITE_RETRY_AFTER_S))
+        .send({ ok: false, error: 'Saving generated data for this project. Try again in a few seconds.' });
+    }
+
     const updated: Project = {
       ...existing,
       name: parsed.data.name,
@@ -169,20 +193,29 @@ export async function projectRoutes(app: FastifyInstance) {
       groupId: parsed.data.groupId === undefined ? existing.groupId ?? null : parsed.data.groupId,
       updatedAt: new Date().toISOString(),
     };
-    projectStore.set(updated);
 
+    // Sync the data DB first and store the schema only if that worked, so the
+    // stored schema never claims a drop that did not happen.
     const dbPath = projectDbPath(req.params.id);
     if (fs.existsSync(dbPath)) {
       try {
         // Evict any cached D1 connection so schema changes are not served
         // through stale prepared statements.
         closeProjectDb(req.params.id);
-        updateSqliteSchema(updated.tables, dbPath);
+        // Drops need proof the client saw the current schema; without
+        // expectedUpdatedAt (older clients, scripts) the sync only adds.
+        const prevTables = expectedUpdatedAt !== undefined ? existing.tables : [];
+        updateSqliteSchema(prevTables, updated.tables, dbPath);
       } catch (e) {
         app.log.warn({ err: e, projectId: req.params.id }, 'Failed to update project DB schema');
+        return reply.code(500).send({
+          ok: false,
+          error: `Could not apply the schema change to saved data: ${(e as Error).message}`,
+        });
       }
     }
 
+    projectStore.set(updated);
     reply.send({ ok: true, data: updated });
   });
 
@@ -517,13 +550,27 @@ export async function projectRoutes(app: FastifyInstance) {
       if (job.projectId !== req.params.id) return reply.code(400).send({ ok: false, error: 'Job does not belong to this project' });
       if (!job.resultPaths) return reply.code(400).send({ ok: false, error: 'No result data in job' });
 
-      ensureProjectDataDir();
-      const dbPath = projectDbPath(req.params.id);
-
-      // A cached D1 connection would pin the old file (Windows: unlink fails
-      // on open handles) and keep serving stale data after the rebuild.
-      closeProjectDb(req.params.id);
-      await buildSqliteDb(project.tables, job.resultPaths, dbPath);
+      if (!tryBeginDataWrite(req.params.id)) {
+        return reply
+          .code(503)
+          .header('Retry-After', String(DATA_WRITE_RETRY_AFTER_S))
+          .send({ ok: false, error: 'A data save is already running for this project.' });
+      }
+      try {
+        ensureProjectDataDir();
+        const dbPath = projectDbPath(req.params.id);
+        // Replace only the schema tables: the file also holds tables that
+        // users' D1 migrations created (and d1_migrations), which must survive.
+        await saveProjectData(project.tables, job.resultPaths, dbPath, getTempDir());
+        // Evict the cached D1 connection so it does not serve stale prepared
+        // statements for replaced tables.
+        closeProjectDb(req.params.id);
+      } catch (e) {
+        app.log.warn({ err: e, projectId: req.params.id }, 'Failed to save project data');
+        return reply.code(500).send({ ok: false, error: `Could not save data: ${(e as Error).message}` });
+      } finally {
+        endDataWrite(req.params.id);
+      }
 
       reply.send({ ok: true, data: { savedAt: new Date().toISOString() } });
     },

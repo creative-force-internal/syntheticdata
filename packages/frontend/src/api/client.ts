@@ -96,11 +96,37 @@ export async function createProject(name: string, tables: DatasetSchema[], group
   return data.data;
 }
 
-export async function updateProject(id: string, name: string, tables: DatasetSchema[], groupId?: string | null): Promise<Project> {
-  const body: Record<string, unknown> = { name, tables };
+/**
+ * Save a project. `expectedUpdatedAt` is the updatedAt the caller loaded: the
+ * server rejects the save with 409 when the project changed since (see
+ * isConflictError), because saving an outdated table list would drop tables
+ * from the saved data.
+ */
+export async function updateProject(
+  id: string,
+  name: string,
+  tables: DatasetSchema[],
+  expectedUpdatedAt: string,
+  groupId?: string | null,
+): Promise<Project> {
+  const body: Record<string, unknown> = { name, tables, expectedUpdatedAt };
   if (groupId !== undefined) body.groupId = groupId;
   const { data } = await api.put<{ ok: true; data: Project }>(`/projects/${id}`, body);
   return data.data;
+}
+
+/** True when the server rejected a project save because it changed elsewhere. */
+export function isConflictError(e: unknown): boolean {
+  return axios.isAxiosError(e) && e.response?.status === 409;
+}
+
+/** The server's `{ ok: false, error }` message when there is one. */
+export function apiErrorMessage(e: unknown): string {
+  if (axios.isAxiosError(e)) {
+    const msg = (e.response?.data as { error?: unknown } | undefined)?.error;
+    if (typeof msg === 'string') return msg;
+  }
+  return (e as Error).message;
 }
 
 export interface ResyncResult {
@@ -118,7 +144,7 @@ export async function resyncProjectSchema(id: string): Promise<ResyncResult> {
 /** Move a project to a different group (or null = Uncategorized). Fetches first to preserve tables. */
 export async function moveProjectToGroup(id: string, groupId: string | null): Promise<Project> {
   const existing = await getProject(id);
-  return updateProject(id, existing.name, existing.tables, groupId);
+  return updateProject(id, existing.name, existing.tables, existing.updatedAt, groupId);
 }
 
 export async function deleteProject(id: string): Promise<void> {
@@ -130,8 +156,10 @@ export async function duplicateProject(id: string): Promise<Project> {
   return data.data;
 }
 
-export async function renameProject(id: string, name: string, tables: DatasetSchema[]): Promise<Project> {
-  return updateProject(id, name, tables);
+/** Rename a project. Fetches first so the current tables are sent back unchanged. */
+export async function renameProject(id: string, name: string): Promise<Project> {
+  const existing = await getProject(id);
+  return updateProject(id, name, existing.tables, existing.updatedAt);
 }
 
 export async function inferFromPrisma(source: string, name?: string): Promise<Project> {

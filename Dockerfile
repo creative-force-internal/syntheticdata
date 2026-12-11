@@ -50,7 +50,7 @@ FROM node:20-bookworm-slim AS runtime
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3001 \
-    FRONTEND_DIST=/app/frontend/dist \
+    FRONTEND_DIST=/app/packages/frontend/dist \
     DB_PATH=/app/data/synthetic.db
 
 WORKDIR /app
@@ -66,7 +66,9 @@ COPY --from=prod-deps --chown=synthetic:nodejs /app/node_modules ./node_modules
 COPY --from=prod-deps --chown=synthetic:nodejs /app/packages/backend/node_modules ./packages/backend/node_modules
 COPY --from=build     --chown=synthetic:nodejs /app/packages/backend/dist ./packages/backend/dist
 COPY --from=build     --chown=synthetic:nodejs /app/packages/backend/package.json ./packages/backend/package.json
-COPY --from=build     --chown=synthetic:nodejs /app/packages/frontend/dist ./frontend/dist
+# Same path as the Railpack image (repo built in place under /app), so one
+# FRONTEND_DIST value in ecs-task-def.json works for both builds.
+COPY --from=build     --chown=synthetic:nodejs /app/packages/frontend/dist ./packages/frontend/dist
 COPY --chown=synthetic:nodejs package.json ./
 
 USER synthetic

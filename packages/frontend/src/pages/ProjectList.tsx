@@ -6,7 +6,7 @@ import { nanoid } from 'nanoid';
 import {
   listProjects, createProject, deleteProject, inferFromPrisma, inferProjectFromSql,
   previewProjectFromSql,
-  inferProjectFromEr, inferFromCsv, duplicateProject, updateProject, moveProjectToGroup,
+  inferProjectFromEr, inferFromCsv, duplicateProject, renameProject, moveProjectToGroup,
   listTemplates, createFromTemplate,
   listGroups, createGroup, updateGroup, deleteGroup,
 } from '../api/client.js';
@@ -109,7 +109,9 @@ export function ProjectList() {
   async function handleRename(id: string, name: string) {
     const project = projects.find(p => p.id === id);
     if (!project || !name.trim() || name.trim() === project.name) return;
-    const updated = await updateProject(id, name.trim(), project.tables);
+    // renameProject sends the current tables, not this list's snapshot of
+    // them, so a stale list cannot drop tables from the saved data.
+    const updated = await renameProject(id, name.trim());
     setProjects(ps => ps.map(p => p.id === id ? updated : p));
   }
 

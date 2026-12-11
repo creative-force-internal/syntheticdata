@@ -68,6 +68,24 @@ export async function readJsonlRows(filePath: string, limit: number): Promise<Ge
   return rows;
 }
 
+/** Prefix of save-data staging DBs (see saveProjectData). */
+export const STAGE_FILE_PREFIX = 'stage_';
+
+/**
+ * Delete staging DBs a crashed or killed save-data left behind. Call once at
+ * startup, before any request can start a save.
+ */
+export function removeLeftoverStageFiles(): void {
+  try {
+    const dir = getTempDir();
+    for (const f of fs.readdirSync(dir)) {
+      if (f.startsWith(STAGE_FILE_PREFIX)) {
+        try { fs.unlinkSync(path.join(dir, f)); } catch { /* ignore */ }
+      }
+    }
+  } catch { /* ignore */ }
+}
+
 /** Delete all temp files associated with a job. */
 export function cleanupJobFiles(jobId: string): void {
   try {
