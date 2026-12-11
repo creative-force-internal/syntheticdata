@@ -14,6 +14,7 @@ import { groupRoutes } from './routes/group.routes.js';
 import rateLimit from '@fastify/rate-limit';
 import { mcpRoutes } from './routes/mcp.routes.js';
 import { d1Routes } from './routes/d1-compat.routes.js';
+import { removeLeftoverStageFiles } from './services/tempfile.service.js';
 
 const app = Fastify({
   logger: {
@@ -66,6 +67,9 @@ await app.register(rateLimit, {
 
 const maxUploadMb = Number(process.env.MAX_UPLOAD_MB ?? 10);
 await app.register(multipart, { limits: { fileSize: maxUploadMb * 1024 * 1024 } });
+
+// A save-data killed mid-way (crash, redeploy) leaves its staging DB behind.
+removeLeftoverStageFiles();
 
 await app.register(schemaRoutes, { prefix: '/api/v1' });
 await app.register(generateRoutes, { prefix: '/api/v1' });

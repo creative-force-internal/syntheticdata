@@ -148,6 +148,23 @@ const rebuild = await p.d1('/execute', {
 check(rebuild.status === 200, `FK-off table rebuild applies (got ${rebuild.status})`);
 check((await p.count('child')) === 1, 'table rebuild kept child rows (no cascade)');
 
+// Same rebuild with the function-call pragma form.
+await p.d1('/execute', {
+  sql: `CREATE TABLE parent2 (id INTEGER PRIMARY KEY);
+        CREATE TABLE child2 (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent2(id) ON DELETE CASCADE);
+        INSERT INTO parent2 VALUES (1); INSERT INTO child2 VALUES (1, 1);`,
+});
+const rebuild2 = await p.d1('/execute', {
+  sql: `PRAGMA foreign_keys(OFF);
+        CREATE TABLE __new_parent2 (id INTEGER PRIMARY KEY, label TEXT);
+        INSERT INTO __new_parent2 (id) SELECT id FROM parent2;
+        DROP TABLE parent2;
+        ALTER TABLE __new_parent2 RENAME TO parent2;
+        PRAGMA foreign_keys(ON);`,
+});
+check(rebuild2.status === 200, `PRAGMA foreign_keys(OFF) rebuild applies (got ${rebuild2.status})`);
+check((await p.count('child2')) === 1, 'foreign_keys(OFF) rebuild kept child rows (no cascade)');
+
 const vac = await p.d1('/execute', { sql: `CREATE TABLE vac_t (x INTEGER); VACUUM;` });
 check(vac.status === 200, `script with VACUUM runs (got ${vac.status} ${JSON.stringify(vac.json)})`);
 const jm = await p.d1('/execute', { sql: `PRAGMA journal_mode=WAL; CREATE TABLE jm_t (x INTEGER);` });
@@ -246,6 +263,26 @@ check((await p.count('product_reviews')) === 1, 'D1 child rows kept (no cascade 
 check((await p.count('d1_migrations')) === 1, 'd1_migrations rows kept after save-data');
 check((await p.count('child')) === 1, 'other D1 rows kept after save-data');
 check((await p.tableSql('Users')).includes('AUTOINCREMENT'), 'Users definition kept (AUTOINCREMENT)');
+
+// save-data refuses a D1 table that shares no column with the generated data
+// (schema saved before the DB existed, so PUT never added the columns).
+const nc = await newProject('d1-safety-check-nocols');
+await nc.put([table('w1', 'widgets', [col('w1c1', 'other', 'string')])]);
+await nc.d1('/execute', { sql: `CREATE TABLE widgets (wid INTEGER PRIMARY KEY, label TEXT); INSERT INTO widgets (label) VALUES ('keep');` });
+const ncJob = await nc.generate([{ tableId: 'w1', rowCount: 3 }]);
+const ncSave = await nc.saveData(ncJob.jobId);
+check(ncSave.status >= 400 && ncSave.json?.ok === false && /widgets/.test(ncSave.json?.error ?? ''),
+  `save-data with no shared columns fails naming the table (got ${ncSave.status} ${JSON.stringify(ncSave.json)})`);
+check((await nc.count('widgets')) === 1, 'table with no shared columns kept its rows');
+
+// save-data blocked by a D1 constraint names the table and the SQLite error.
+const cc = await newProject('d1-safety-check-constraint');
+await cc.d1('/execute', { sql: `CREATE TABLE gadgets (name TEXT CHECK (length(name) > 1000)); CREATE TABLE gadgets_keep (x INTEGER);` });
+await cc.put([table('g1', 'gadgets', [col('g1c1', 'name', 'string')])]);
+const ccJob = await cc.generate([{ tableId: 'g1', rowCount: 3 }]);
+const ccSave = await cc.saveData(ccJob.jobId);
+check(ccSave.status >= 400 && /gadgets/.test(ccSave.json?.error ?? '') && /CHECK/i.test(ccSave.json?.error ?? ''),
+  `constraint failure names table and SQLite error (got ${ccSave.status} ${JSON.stringify(ccSave.json)})`);
 
 // ── 4. resync-schema ─────────────────────────────────────────────────────────
 const resync = await api('POST', `/api/v1/projects/${p.id}/resync-schema`, {});

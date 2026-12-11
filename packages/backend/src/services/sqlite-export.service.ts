@@ -11,6 +11,7 @@ import path from 'path';
 import readline from 'readline';
 import { nanoid } from 'nanoid';
 import type { ColumnDataType, ColumnSchema, DatasetSchema } from '../types/index.js';
+import { STAGE_FILE_PREFIX } from './tempfile.service.js';
 
 // ─── SQLite type inference ────────────────────────────────────────────────────
 
@@ -419,6 +420,17 @@ function copyStagedTables(stagePath: string, destPath: string): void {
           (db.prepare(`SELECT name FROM main.sqlite_master WHERE type='index'`).all() as { name: string }[])
             .map(r => r.name.toLowerCase()),
         );
+        // A D1 table keeps its own constraints (types, NOT NULL, UNIQUE,
+        // STRICT); say which table rejected the generated rows and why.
+        const insertOrExplain = (table: string, insertSql: string): void => {
+          try {
+            db.exec(insertSql);
+          } catch (e) {
+            throw new Error(
+              `Table "${table}" rejected the generated rows: ${(e as Error).message}. Nothing was saved.`,
+            );
+          }
+        };
         const colsOf = (schema: 'main' | 'stage', table: string): string[] =>
           (db.prepare(`PRAGMA ${schema}.table_info(${quoteIdent(table)})`).all() as { name: string }[])
             .map(c => c.name);
@@ -429,17 +441,23 @@ function copyStagedTables(stagePath: string, destPath: string): void {
           if (existing) {
             const mainCols = new Map(colsOf('main', existing).map(c => [c.toLowerCase(), c]));
             const shared = colsOf('stage', name).filter(c => mainCols.has(c.toLowerCase()));
-            db.exec(`DELETE FROM main.${quoteIdent(existing)}`);
-            if (shared.length > 0) {
-              const dst = shared.map(c => quoteIdent(mainCols.get(c.toLowerCase())!)).join(', ');
-              const src = shared.map(quoteIdent).join(', ');
-              db.exec(`INSERT INTO main.${quoteIdent(existing)} (${dst}) SELECT ${src} FROM stage.${quoteIdent(name)}`);
+            // Clearing the table and inserting nothing would silently wipe it.
+            if (shared.length === 0) {
+              throw new Error(
+                `Table "${existing}" in the saved data shares no column with the generated data; `
+                + 'nothing was saved. Align the table\'s columns with the project schema first.',
+              );
             }
+            db.exec(`DELETE FROM main.${quoteIdent(existing)}`);
+            const dst = shared.map(c => quoteIdent(mainCols.get(c.toLowerCase())!)).join(', ');
+            const src = shared.map(quoteIdent).join(', ');
+            insertOrExplain(existing,
+              `INSERT INTO main.${quoteIdent(existing)} (${dst}) SELECT ${src} FROM stage.${quoteIdent(name)}`);
             replaced.push(existing);
           } else {
             // Unqualified CREATE TABLE in the staged SQL creates in main.
             db.exec(sql);
-            db.exec(`INSERT INTO main.${quoteIdent(name)} SELECT * FROM stage.${quoteIdent(name)}`);
+            insertOrExplain(name, `INSERT INTO main.${quoteIdent(name)} SELECT * FROM stage.${quoteIdent(name)}`);
             replaced.push(name);
           }
           // Add the staged indexes the destination does not have yet.
@@ -481,7 +499,7 @@ export async function saveProjectData(
   destPath: string,
   stageDir: string,
 ): Promise<void> {
-  const stagePath = path.join(stageDir, `stage_${nanoid()}.db`);
+  const stagePath = path.join(stageDir, `${STAGE_FILE_PREFIX}${nanoid()}.db`);
   try {
     await buildSqliteDb(tables, resultPaths, stagePath);
     copyStagedTables(stagePath, destPath);

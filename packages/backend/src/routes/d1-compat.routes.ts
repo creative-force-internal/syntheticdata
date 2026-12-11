@@ -217,7 +217,7 @@ const TXN_CONTROL_RE = /(?:^|;)\s*(?:begin|commit|rollback|savepoint|release|end
 // and changing journal_mode (`= x` or `(x)`) to/from WAL errors. A script containing them
 // cannot be made atomic, so it runs as-is.
 const NO_TXN_STMT_RE = /(?:^|;)\s*(?:vacuum\b|pragma\s+(?:\w+\.)?journal_mode\s*[=(])/i;
-const FK_OFF_RE = /(?:^|;)\s*pragma\s+(?:main\.)?foreign_keys\s*=\s*['"]?(?:off|0|false|no)\b/i;
+const FK_OFF_RE = /(?:^|;)\s*pragma\s+(?:main\.)?foreign_keys\s*[=(]\s*['"]?(?:off|0|false|no)\b/i;
 
 /**
  * Run a multi-statement script (a migration file) atomically, as D1 does:
